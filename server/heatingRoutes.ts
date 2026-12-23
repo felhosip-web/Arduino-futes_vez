@@ -1,5 +1,5 @@
-import { timingSafeEqual } from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
+import { createAuthHelpers, createRateLimiter, getClientIp } from './auth.ts';
 import {
   DEFAULT_RESOLUTION_FOR_RANGE,
   normalizeHistoryRange,
@@ -20,6 +20,7 @@ import {
   validateDs18b20RomAddress,
   validateHeatingCommand,
   validateSingleOutputBody,
+  validateDeviceId,
 } from './validation.ts';
 
 export interface HeatingRouterOptions {
@@ -27,6 +28,7 @@ export interface HeatingRouterOptions {
   apiKey?: string;
 }
 
+const DEVICE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const deviceLocks = new Map<string, Promise<void>>();
 
 async function withDeviceLock<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
@@ -40,7 +42,15 @@ async function withDeviceLock<T>(deviceId: string, fn: () => Promise<T>): Promis
 
   await prev;
   try {
-    return await fn();
+    const result = await fn();
+    // Az ACK várakozása is a lockon belül: így két parancs nem írhatja felül egymás pendingCmdId-jét.
+    if (result && typeof result === 'object' && 'ackPromise' in result) {
+      const ackPromise = (result as { ackPromise?: unknown }).ackPromise;
+      if (ackPromise && typeof (ackPromise as Promise<unknown>).then === 'function') {
+        await ackPromise;
+      }
+    }
+    return result;
   } finally {
     release();
     if (deviceLocks.get(deviceId) === tail) {
@@ -49,65 +59,33 @@ async function withDeviceLock<T>(deviceId: string, fn: () => Promise<T>): Promis
   }
 }
 
-function isValidBearerToken(authHeader: string | undefined, expectedKey: string): boolean {
-  if (!authHeader || !expectedKey) return false;
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match) return false;
-  const providedBuf = Buffer.from(match[1].trim(), 'utf8');
-  const expectedBuf = Buffer.from(expectedKey, 'utf8');
-  if (providedBuf.length !== expectedBuf.length) return false;
-  return timingSafeEqual(providedBuf, expectedBuf);
-}
-
-function getClientIp(req: Request): string {
-  return req.ip || req.socket?.remoteAddress || 'unknown';
-}
-
 export function createHeatingRouter(
   bridge: HeatingMqttBridge,
   options: HeatingRouterOptions = {}
 ): Router {
   const router = Router();
-  const host = (options.host ?? process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
-  const apiKey = (options.apiKey ?? process.env.HEATING_API_KEY ?? '').trim();
-  const isLocalhost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-
-  const requireBearerAuth = (req: Request, res: Response, next: NextFunction): void => {
-    if (!apiKey && isLocalhost) {
-      next();
-      return;
-    }
-    if (!isValidBearerToken(req.headers.authorization, apiKey)) {
+  const { requireBearerAuth, requireGetAuth } = createAuthHelpers({
+    host: options.host,
+    apiKey: options.apiKey,
+    onUnauthorized: (req) =>
       bridge.logBackendEvent(
         'WARN',
         'API_401',
         `Unauthorized ${req.method} ${req.originalUrl} IP=${getClientIp(req)}`
-      );
-      res.status(401).json({ error: 'Unauthorized' });
+      ),
+  });
+
+  // Eszközazonosító validálása minden /:id útvonalon (megakadályozza a topic-manipulációt)
+  router.param('id', (req: Request, res: Response, next: NextFunction, value: string) => {
+    if (!DEVICE_ID_PATTERN.test(value) || !validateDeviceId(value)) {
+      res.status(400).json({ error: 'Érvénytelen eszközazonosító.' });
       return;
     }
     next();
-  };
+  });
 
-  const requireGetAuth = (req: Request, res: Response, next: NextFunction): void => {
-    if (isLocalhost) {
-      next();
-      return;
-    }
-    if (!isValidBearerToken(req.headers.authorization, apiKey)) {
-      bridge.logBackendEvent(
-        'WARN',
-        'API_401',
-        `Unauthorized ${req.method} ${req.originalUrl} IP=${getClientIp(req)}`
-      );
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-    next();
-  };
-
-  // Minden POST /api/heating/:id/* végpont védelme Bearer tokennel
-  router.post('/:id/*', requireBearerAuth);
+  // Minden POST /api/heating/:id/* végpont védelme Bearer tokennel + rate limitinggel
+  router.post('/:id/*', createRateLimiter(60_000, 60), requireBearerAuth);
 
   // GET /api/heating/:id/logs/export - szöveges (.txt) napló letöltés (Bearer auth-os)
   router.get('/:id/logs/export', requireBearerAuth, (req, res) => {
@@ -124,7 +102,7 @@ export function createHeatingRouter(
     }
 
     const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_') || 'device';
-    const text = bridge.getLogsStore().exportText(levelFilter);
+    const text = bridge.getLogsStore().exportText(levelFilter, id);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="heating-logs-${safeId}.txt"`);
     res.send(text);
@@ -150,15 +128,16 @@ export function createHeatingRouter(
       page: Number.isFinite(pageRaw) ? pageRaw : 1,
       limit: Number.isFinite(limitRaw) ? limitRaw : 20,
       level: levelFilter,
+      deviceId: id,
     });
 
     res.json(result);
   });
 
-  // DELETE /api/heating/:id/logs - backend + ESP naplópuffer kiürítése (Bearer auth-os)
+  // DELETE /api/heating/:id/logs - az adott eszköz naplójának törlése (Bearer auth-os)
   router.delete('/:id/logs', requireBearerAuth, async (req, res) => {
     const { id } = req.params;
-    const deleted = bridge.getLogsStore().clear();
+    const deleted = bridge.getLogsStore().clear(id);
 
     if (bridge.isConnected()) {
       try {
@@ -168,7 +147,7 @@ export function createHeatingRouter(
       }
     }
 
-    bridge.logBackendEvent('INFO', 'LOGS_CLEARED_BY_USER', `Naplo uritve (${id})`);
+    bridge.logBackendEvent('INFO', 'LOGS_CLEARED_BY_USER', `Naplo uritve (${id})`, id);
 
     res.json({ ok: true, deleted });
   });
@@ -223,7 +202,8 @@ export function createHeatingRouter(
           return { conflict: true as const };
         }
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 4500);
+        // README: max 3000 ms ACK várakozás; a scan is ezt használja
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishAction(id, {
             action: 'sensorScan',
@@ -256,6 +236,8 @@ export function createHeatingRouter(
         });
         return;
       }
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,
@@ -326,7 +308,7 @@ export function createHeatingRouter(
         }
 
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3500);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishAction(id, {
             action: 'sensorLearn',
@@ -384,6 +366,8 @@ export function createHeatingRouter(
           `${id} role=${role} address=${normalizedAddr} (cmdId=${ack.cmdId})`
         );
       }
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,
@@ -499,7 +483,7 @@ export function createHeatingRouter(
           return { ok: false as const, error: validation.error };
         }
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishCommand(id, validation.value, meta);
         } catch (err) {
@@ -533,6 +517,8 @@ export function createHeatingRouter(
 
       bridge.logBackendEvent('INFO', 'API_CMD', `POST /command OK (cmdId=${ack.cmdId})`);
 
+      bridge.confirmCommand(id, ack.cmdId);
+
       res.json({
         ok: true,
         acked: true,
@@ -565,9 +551,13 @@ export function createHeatingRouter(
           return { conflict: true as const };
         }
 
-        const fullCommand = buildSingleOutputCommand(current, validation.value);
+        const built = buildSingleOutputCommand(current, validation.value);
+        if (!built.ok) {
+          return { status: 400 as const, error: built.error };
+        }
+        const fullCommand = built.value;
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishCommand(id, fullCommand, meta);
         } catch (err) {
@@ -576,16 +566,19 @@ export function createHeatingRouter(
         }
         return {
           conflict: false as const,
+          status: 200 as const,
           fullCommand,
           cmdId: meta.cmdId,
           ackPromise: waiter.promise,
         };
       });
 
-      if (result.conflict) {
-        res.status(409).json({
-          error: 'Nincs még ESP állapot',
-        });
+      if ('conflict' in result && result.conflict) {
+        res.status(409).json({ error: 'Nincs még ESP állapot' });
+        return;
+      }
+      if ('status' in result && result.status !== 200) {
+        res.status(result.status).json({ error: result.error });
         return;
       }
 
@@ -600,6 +593,8 @@ export function createHeatingRouter(
         });
         return;
       }
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,
@@ -650,7 +645,7 @@ export function createHeatingRouter(
         }
 
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishCommand(id, built.value, meta);
         } catch (err) {
@@ -681,6 +676,8 @@ export function createHeatingRouter(
         });
         return;
       }
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,
@@ -731,7 +728,7 @@ export function createHeatingRouter(
         }
 
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishCommand(id, built.value, meta);
         } catch (err) {
@@ -762,6 +759,8 @@ export function createHeatingRouter(
         });
         return;
       }
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,
@@ -812,7 +811,7 @@ export function createHeatingRouter(
         }
 
         const meta = bridge.generateCmdId();
-        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000);
+        const waiter = bridge.createCommandAckWaiter(meta.cmdId, 3000, id, meta.cmdSeq);
         try {
           await bridge.publishCommand(id, built.value, meta);
         } catch (err) {
@@ -849,6 +848,8 @@ export function createHeatingRouter(
         'API_HEARTBEAT',
         `POST /heartbeat OK (${result.command.heartbeat.intervalSec}s, cmdId=${ack.cmdId})`
       );
+
+      bridge.confirmCommand(id, ack.cmdId);
 
       res.json({
         ok: true,

@@ -2430,7 +2430,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         if (strcmp(action, "forceSync") == 0) {
             logEvent(LOG_INFO, "FORCE_SYNC", "Idoszinkron keres (mqtt)");
             if (!state.ntpSynced && WiFi.status() == WL_CONNECTED) {
-                loopMonitorSuspend = true;
+                loopMonitorSuspendUntilMs = millis() + 2000UL;
                 configTime(3600, 3600, NTP_SERVER_1, NTP_SERVER_2);
                 setenv("TZ", NTP_TZ_INFO, 1);
                 tzset();
@@ -2702,7 +2702,7 @@ void handleWifiPortalSave() {
     wifiSsid = ssid;
     wifiPassword = password;
     wifiPortalMessage = "Az adatok elmentve. Csatlakozás folyamatban; ha nem sikerül, add meg újra a hálózatot.";
-    loopMonitorSuspend = true;
+    loopMonitorSuspendUntilMs = millis() + 2000UL;
     WiFi.mode(WIFI_AP_STA);
     WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
     lastWifiTryMs = millis();
@@ -2719,7 +2719,7 @@ void handleWifiPortalNotFound() {
 }
 
 void beginWifiPortal(const char* message) {
-    loopMonitorSuspend = true;
+    loopMonitorSuspendUntilMs = millis() + 2000UL;
     wifiPortalMessage = message;
     lastWifiPortalTryMs = millis();
     WiFi.mode(wifiSsid.length() == 0 ? WIFI_AP : WIFI_AP_STA);
@@ -2742,7 +2742,7 @@ void beginWifiPortal(const char* message) {
 }
 
 void stopWifiPortal() {
-    loopMonitorSuspend = true;
+    loopMonitorSuspendUntilMs = millis() + 2000UL;
     wifiPortalDns.stop();
     wifiPortalServer.stop();
     WiFi.softAPdisconnect(true);
@@ -2765,7 +2765,7 @@ void loadWifiCredentials() {
 }
 
 void startNtpSync(uint32_t now) {
-    loopMonitorSuspend = true;
+    loopMonitorSuspendUntilMs = millis() + 2000UL;
     configTime(3600, 3600, NTP_SERVER_1, NTP_SERVER_2);
     setenv("TZ", NTP_TZ_INFO, 1);
     tzset();
@@ -2881,7 +2881,7 @@ void maintainConnectivity(uint32_t now) {
 
         if (static_cast<uint32_t>(now - lastWifiTryMs) >= WIFI_RECONNECT_MS) {
             lastWifiTryMs = now;
-            loopMonitorSuspend = true;
+            loopMonitorSuspendUntilMs = millis() + 2000UL;
             logEvent(LOG_INFO, "WIFI_RETRY", "WiFi ujracsatlakozas");
             WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
         }
@@ -2923,7 +2923,7 @@ void maintainConnectivity(uint32_t now) {
                 return;
             }
 
-            loopMonitorSuspend = true;
+            loopMonitorSuspendUntilMs = millis() + 2000UL;
             esp_task_wdt_reset();
             if (mqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD,
                              TOPIC_STATUS, 1, true,

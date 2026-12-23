@@ -1744,6 +1744,14 @@ void MenuController::updateSensorManualTeaching(uint32_t now) {
             if (_state->learnCompletedSeq != _seenLearnSeq) {
                 _seenLearnSeq = _state->learnCompletedSeq;
                 if (_state->learnLastOk) {
+                    if (_manualAddrIdx >= _state->scanCount) {
+                        logEvent(LOG_WARN, "SENSOR_LEARN_BY_MENU", "SAVING: scan lista megvaltozott");
+                        _manualConfirmActive = false;
+                        _manualConfirmUntilMs = 0;
+                        _manualPhase = MANUAL_PHASE_ADDR;
+                        _menuDirty = true;
+                        break;
+                    }
                     char addr3[12];
                     formatAddressLast3Bytes(_state->scanFound[_manualAddrIdx].address, addr3, sizeof(addr3));
                     if (_manualReassignFromRole >= 0 &&
@@ -2127,7 +2135,8 @@ void MenuController::formatEditValueString(const MenuItem& item, char* buf, size
     if (bufLen == 0) return;
 
     if (item.type == ITEM_EDIT_FLOAT) {
-        if (item.extraId == EDIT_PUMP_START && _editPartnerFloat < _state->pumpConfig.pumpStopTemp) {
+        // Pumpa START szerkesztésnél a STOP partner értékét mutatjuk (csak kijelzés)
+        if (item.extraId == EDIT_PUMP_START && _editPartnerFloat < _editFloat) {
             snprintf(buf, bufLen, "%.1fC(St%.0f)", _editFloat, _editPartnerFloat);
         } else {
             snprintf(buf, bufLen, "%.1fC", _editFloat);

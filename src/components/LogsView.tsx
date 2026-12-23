@@ -8,7 +8,7 @@ import {
   ScrollText,
   Trash2,
 } from 'lucide-react';
-import { API_URL, DEVICE_ID } from '../config';
+import { API_URL, DEVICE_ID, apiFetch, authHeaders } from '../config';
 import type {
   LogEntry,
   LogLevel,
@@ -100,7 +100,7 @@ export function LogsView({ refreshSignal = 0 }: LogsViewProps) {
           params.set('level', levelFilter);
         }
 
-        const res = await fetch(
+        const res = await apiFetch(
           `${API_URL}/api/heating/${DEVICE_ID}/logs?${params.toString()}`,
           { signal: options?.signal }
         );
@@ -172,7 +172,7 @@ export function LogsView({ refreshSignal = 0 }: LogsViewProps) {
     setExporting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(`${API_URL}/api/heating/${DEVICE_ID}/logs/export`);
+      const res = await apiFetch(`${API_URL}/api/heating/${DEVICE_ID}/logs/export`);
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: string } | null;
         throw new Error(body?.error || `Exportálási hiba (HTTP ${res.status})`);
@@ -200,7 +200,7 @@ export function LogsView({ refreshSignal = 0 }: LogsViewProps) {
     setClearing(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(`${API_URL}/api/heating/${DEVICE_ID}/logs`, {
+      const res = await apiFetch(`${API_URL}/api/heating/${DEVICE_ID}/logs`, {
         method: 'DELETE',
       });
       if (!res.ok) {

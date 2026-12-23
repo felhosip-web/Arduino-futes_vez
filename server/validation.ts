@@ -15,6 +15,13 @@ import type {
 
 export const SAFETY_OVERHEAT_TEMP = 95.0;
 
+/** Engedélyezett eszközazonosító: MQTT topic biztonságos, kisbetűs alfanumerikus + '-'/'_' */
+export const DEVICE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function validateDeviceId(raw: unknown): raw is string {
+  return typeof raw === 'string' && DEVICE_ID_REGEX.test(raw);
+}
+
 export const DEFAULT_SAFETY_CONFIG: SafetyConfig = {
   safetyOverheatTemp: SAFETY_OVERHEAT_TEMP,
 };
@@ -439,6 +446,78 @@ function validateResolvedHeartbeat(
   return { ok: true, value: cfg };
 }
 
+/**
+ * Teljes parancs újravalidálása a feloldott (örökölt) bázison is.
+ * Megakadályozza, hogy egy korábbi, nem ellenőrzött ESP státusz vagy elutasított parancs
+ * érvénytelen értékei jussanak el a mikrovezérlőhöz.
+ */
+export function validateResolvedHeatingCommand(
+  raw: unknown
+): ValidationResult<HeatingCommand> | ValidationError {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'A parancs érvényes objektum kell legyen.' };
+  }
+  const cmd = raw as Record<string, unknown>;
+
+  const targetTemp = cmd.targetTemp;
+  if (typeof targetTemp !== 'number' || !Number.isFinite(targetTemp)) {
+    return { ok: false, error: 'A targetTemp mezőnek véges számnak kell lennie.' };
+  }
+  if (targetTemp < 10 || targetTemp > 30) {
+    return { ok: false, error: 'A targetTemp értéke 10 és 30 °C között lehet.' };
+  }
+
+  const mode = cmd.mode;
+  if (typeof mode !== 'string' || !(VALID_MODES as readonly string[]).includes(mode)) {
+    return { ok: false, error: 'A mode csak "auto", "manual" vagy "off" lehet.' };
+  }
+  if (typeof cmd.manualHeating !== 'boolean') {
+    return { ok: false, error: 'A manualHeating mező csak boolean lehet.' };
+  }
+
+  const outs = cmd.kimenetek;
+  if (!outs || typeof outs !== 'object' || Array.isArray(outs)) {
+    return { ok: false, error: 'A kimenetek mezőnek objektumnak kell lennie.' };
+  }
+  const outsMap = outs as Record<string, unknown>;
+  for (const key of Object.keys(outsMap)) {
+    if (!isOutputKey(key)) {
+      return { ok: false, error: `Ismeretlen kimenet kulcs: "${key}".` };
+    }
+  }
+  const normalizedOutputs = {} as HeatingOutputs;
+  for (const key of OUTPUT_KEYS) {
+    if (typeof outsMap[key] !== 'boolean') {
+      return { ok: false, error: `A kimenetek.${key} mező csak boolean lehet.` };
+    }
+    normalizedOutputs[key] = outsMap[key] as boolean;
+  }
+
+  const pump = validateResolvedPumpConfig(cmd.pumpConfig as PumpConfig);
+  if (!pump.ok) return pump;
+
+  const alarm = validateResolvedAlarmConfig(
+    normalizeAlarmFallback(cmd.alarmConfig as Partial<AlarmConfig> & { overheatTemp?: unknown })
+  );
+  if (!alarm.ok) return alarm;
+
+  const heartbeat = validateResolvedHeartbeat(cmd.heartbeat as HeartbeatConfig);
+  if (!heartbeat.ok) return heartbeat;
+
+  return {
+    ok: true,
+    value: {
+      targetTemp: Math.round(targetTemp * 10) / 10,
+      mode: mode as HeatingMode,
+      manualHeating: cmd.manualHeating,
+      kimenetek: normalizedOutputs,
+      pumpConfig: pump.value,
+      alarmConfig: alarm.value,
+      heartbeat: heartbeat.value,
+    },
+  };
+}
+
 export function validateHeatingCommand(
   body: unknown,
   currentState?: StoredDeviceState,
@@ -540,18 +619,15 @@ export function validateHeatingCommand(
     return heartbeatValidation;
   }
 
-  return {
-    ok: true,
-    value: {
-      targetTemp,
-      mode,
-      manualHeating,
-      kimenetek: normalizedOutputs,
-      pumpConfig: pumpValidation.value,
-      alarmConfig: alarmValidation.value,
-      heartbeat: heartbeatValidation.value,
-    },
-  };
+  return validateResolvedHeatingCommand({
+    targetTemp,
+    mode,
+    manualHeating,
+    kimenetek: normalizedOutputs,
+    pumpConfig: pumpValidation.value,
+    alarmConfig: alarmValidation.value,
+    heartbeat: heartbeatValidation.value,
+  });
 }
 
 export interface SingleOutputBody {
@@ -610,26 +686,26 @@ export function hasValidEspStatus(state: StoredDeviceState | undefined): state i
 export function buildSingleOutputCommand(
   state: StoredDeviceState,
   toggle: SingleOutputBody
-): HeatingCommand {
+): ValidationResult<HeatingCommand> | ValidationError {
   const fresh = resolveFreshBase(state);
   const latest = state.lastStatus ?? state.status;
 
-  return {
-    targetTemp: fresh.targetTemp ?? latest.targetTemp,
-    mode: fresh.mode ?? latest.mode,
+  return validateResolvedHeatingCommand({
+    targetTemp: fresh.targetTemp ?? latest?.targetTemp,
+    mode: fresh.mode ?? latest?.mode,
     manualHeating: fresh.manualHeating ?? false,
     kimenetek: {
-      ...(fresh.kimenetek ?? latest.kimenetek),
+      ...(fresh.kimenetek ?? latest?.kimenetek),
       [toggle.nev]: toggle.ertek,
     },
     pumpConfig: {
-      ...(fresh.pumpConfig ?? latest.pumpConfig ?? DEFAULT_PUMP_CONFIG),
+      ...(fresh.pumpConfig ?? latest?.pumpConfig ?? DEFAULT_PUMP_CONFIG),
     },
-    alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest.alarmConfig),
+    alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest?.alarmConfig),
     heartbeat: {
-      ...(fresh.heartbeat ?? latest.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
+      ...(fresh.heartbeat ?? latest?.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
     },
-  };
+  });
 }
 
 export function buildPumpUpdateCommand(
@@ -660,22 +736,19 @@ export function buildPumpUpdateCommand(
     return pumpValidation;
   }
 
-  return {
-    ok: true,
-    value: {
-      targetTemp: fresh.targetTemp ?? latest.targetTemp,
-      mode: fresh.mode ?? latest.mode,
-      manualHeating: fresh.manualHeating ?? false,
-      kimenetek: {
-        ...(fresh.kimenetek ?? latest.kimenetek),
-      },
-      pumpConfig: pumpValidation.value,
-      alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest.alarmConfig),
-      heartbeat: {
-        ...(fresh.heartbeat ?? latest.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
-      },
+  return validateResolvedHeatingCommand({
+    targetTemp: fresh.targetTemp ?? latest?.targetTemp,
+    mode: fresh.mode ?? latest?.mode,
+    manualHeating: fresh.manualHeating ?? false,
+    kimenetek: {
+      ...(fresh.kimenetek ?? latest?.kimenetek),
     },
-  };
+    pumpConfig: pumpValidation.value,
+    alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest?.alarmConfig),
+    heartbeat: {
+      ...(fresh.heartbeat ?? latest?.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
+    },
+  });
 }
 
 export function buildAlarmUpdateCommand(
@@ -707,24 +780,21 @@ export function buildAlarmUpdateCommand(
     return alarmValidation;
   }
 
-  return {
-    ok: true,
-    value: {
-      targetTemp: fresh.targetTemp ?? latest.targetTemp,
-      mode: fresh.mode ?? latest.mode,
-      manualHeating: fresh.manualHeating ?? false,
-      kimenetek: {
-        ...(fresh.kimenetek ?? latest.kimenetek),
-      },
-      pumpConfig: {
-        ...(fresh.pumpConfig ?? latest.pumpConfig ?? DEFAULT_PUMP_CONFIG),
-      },
-      alarmConfig: alarmValidation.value,
-      heartbeat: {
-        ...(fresh.heartbeat ?? latest.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
-      },
+  return validateResolvedHeatingCommand({
+    targetTemp: fresh.targetTemp ?? latest?.targetTemp,
+    mode: fresh.mode ?? latest?.mode,
+    manualHeating: fresh.manualHeating ?? false,
+    kimenetek: {
+      ...(fresh.kimenetek ?? latest?.kimenetek),
     },
-  };
+    pumpConfig: {
+      ...(fresh.pumpConfig ?? latest?.pumpConfig ?? DEFAULT_PUMP_CONFIG),
+    },
+    alarmConfig: alarmValidation.value,
+    heartbeat: {
+      ...(fresh.heartbeat ?? latest?.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
+    },
+  });
 }
 
 export function buildHeartbeatUpdateCommand(
@@ -755,20 +825,17 @@ export function buildHeartbeatUpdateCommand(
     return heartbeatValidation;
   }
 
-  return {
-    ok: true,
-    value: {
-      targetTemp: fresh.targetTemp ?? latest.targetTemp,
-      mode: fresh.mode ?? latest.mode,
-      manualHeating: fresh.manualHeating ?? false,
-      kimenetek: {
-        ...(fresh.kimenetek ?? latest.kimenetek),
-      },
-      pumpConfig: {
-        ...(fresh.pumpConfig ?? latest.pumpConfig ?? DEFAULT_PUMP_CONFIG),
-      },
-      alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest.alarmConfig),
-      heartbeat: heartbeatValidation.value,
+  return validateResolvedHeatingCommand({
+    targetTemp: fresh.targetTemp ?? latest?.targetTemp,
+    mode: fresh.mode ?? latest?.mode,
+    manualHeating: fresh.manualHeating ?? false,
+    kimenetek: {
+      ...(fresh.kimenetek ?? latest?.kimenetek),
     },
-  };
+    pumpConfig: {
+      ...(fresh.pumpConfig ?? latest?.pumpConfig ?? DEFAULT_PUMP_CONFIG),
+    },
+    alarmConfig: normalizeAlarmFallback(fresh.alarmConfig ?? latest?.alarmConfig),
+    heartbeat: heartbeatValidation.value,
+  });
 }

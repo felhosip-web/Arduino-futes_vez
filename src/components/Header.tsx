@@ -8,7 +8,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { API_URL } from '../config';
+import { API_URL, apiFetch } from '../config';
 import type { MqttBrokerStats, MqttSignalQuality } from '../types/heating';
 
 interface HeaderProps {
@@ -184,7 +184,7 @@ export function Header({
   const fetchMqttStats = useCallback(async () => {
     setFetchingStats(true);
     try {
-      const res = await fetch(`${API_URL}/api/mqtt/stats`);
+      const res = await apiFetch(`${API_URL}/api/mqtt/stats`);
       if (!res.ok) return;
       const data = (await res.json()) as MqttBrokerStats;
       setFetchedStats(data);

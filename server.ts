@@ -5,6 +5,12 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
+import {
+  createAuthHelpers,
+  createRateLimiter,
+  isAuthorizedSocketConnection,
+  isLocalHost,
+} from './server/auth.ts';
 import { HeatingMqttBridge } from './server/mqttBridge.ts';
 import { createHeatingRouter } from './server/heatingRoutes.ts';
 
@@ -28,15 +34,10 @@ const IS_SANDBOX_DEV_PREVIEW =
 // while strictly requiring HEATING_API_KEY for non-localhost bind everywhere else.
 const HOST =
   RAW_HOST === '0.0.0.0' && !HEATING_API_KEY && IS_SANDBOX_DEV_PREVIEW ? '127.0.0.1' : RAW_HOST;
-const IS_LOCALHOST = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1';
-
-if (HOST === '0.0.0.0' && !HEATING_API_KEY) {
-  console.error('HEATING_API_KEY kötelező, ha HOST=0.0.0.0');
-  process.exit(1);
-}
+const IS_LOCALHOST = isLocalHost(HOST);
 
 if (!IS_LOCALHOST && !HEATING_API_KEY) {
-  console.error('HEATING_API_KEY kötelező, ha HOST=0.0.0.0');
+  console.error(`HEATING_API_KEY kötelező, ha HOST=${HOST} (nem-localhost kötés)`);
   process.exit(1);
 }
 
@@ -67,6 +68,7 @@ async function startServer(): Promise<void> {
     })
   );
   app.use(express.json());
+  app.use('/api', createRateLimiter(60_000, 240));
 
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -78,6 +80,37 @@ async function startServer(): Promise<void> {
   });
 
   const mqttBridge = new HeatingMqttBridge(io);
+  const auth = createAuthHelpers({
+    host: HOST,
+    apiKey: HEATING_API_KEY,
+    onUnauthorized: (req) =>
+      mqttBridge.logBackendEvent(
+        'WARN',
+        'API_401',
+        `Unauthorized ${req.method} ${req.originalUrl} IP=${req.ip || req.socket?.remoteAddress || 'unknown'}`
+      ),
+  });
+
+  // Socket.IO kapcsolatok hitelesítése ugyanazzal a kulccsal, mint a REST API
+  io.use((socket, next) => {
+    if (
+      !isAuthorizedSocketConnection(
+        socket.handshake.auth,
+        socket.handshake.headers.authorization,
+        auth.apiKey
+      )
+    ) {
+      mqttBridge.logBackendEvent(
+        'WARN',
+        'SOCKET_401',
+        `Unauthorized Socket.IO connection IP=${socket.handshake.address}`
+      );
+      next(new Error('Unauthorized'));
+      return;
+    }
+    next();
+  });
+
   mqttBridge.connect();
 
   io.on('connection', (socket) => {
@@ -104,15 +137,15 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/mqtt/stats', (_req, res) => {
+  app.get('/api/mqtt/stats', auth.requireGetAuth, (_req, res) => {
     res.json(mqttBridge.getMqttStats());
   });
 
   app.use(
     '/api/heating',
     createHeatingRouter(mqttBridge, {
-      host: HOST,
-      apiKey: HEATING_API_KEY,
+      host: auth.host,
+      apiKey: auth.apiKey,
     })
   );
 

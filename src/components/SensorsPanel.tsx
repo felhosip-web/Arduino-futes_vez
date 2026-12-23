@@ -10,7 +10,7 @@ import {
   Thermometer,
   Wrench,
 } from 'lucide-react';
-import { API_URL, DEVICE_ID } from '../config';
+import { API_URL, DEVICE_ID, apiFetch } from '../config';
 import type {
   HeatingStatusPayload,
   SensorLearnApiResponse,
@@ -219,7 +219,7 @@ export function SensorsPanel({ status, onSensorLearned }: SensorsPanelProps) {
     setScanning(true);
     setScanError(null);
     try {
-      const res = await fetch(`${API_URL}/api/heating/${DEVICE_ID}/sensor/scan`);
+      const res = await apiFetch(`${API_URL}/api/heating/${DEVICE_ID}/sensor/scan`);
       const body = (await res.json().catch(() => null)) as SensorScanApiResponse | null;
       if (!res.ok || !body?.acked) {
         const reason =
@@ -341,7 +341,7 @@ export function SensorsPanel({ status, onSensorLearned }: SensorsPanelProps) {
       setLearnFeedback(null);
 
       try {
-        const res = await fetch(`${API_URL}/api/heating/${DEVICE_ID}/sensor/learn`, {
+        const res = await apiFetch(`${API_URL}/api/heating/${DEVICE_ID}/sensor/learn`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role, address, allowReassign }),

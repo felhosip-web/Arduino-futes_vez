@@ -11,7 +11,7 @@ import {
   Thermometer,
   Wrench,
 } from 'lucide-react';
-import { API_URL, DEVICE_ID } from '../config';
+import { API_URL, DEVICE_ID, apiFetch } from '../config';
 import type { HeatingStatusPayload } from '../types/heating';
 
 interface SystemCheckProps {
@@ -92,7 +92,7 @@ export function SystemCheck({ status, lastUpdatedAt, onSyncTriggered }: SystemCh
     setSyncFeedback(null);
 
     try {
-      const res = await fetch(`${API_URL}/api/heating/${DEVICE_ID}/sync`, {
+      const res = await apiFetch(`${API_URL}/api/heating/${DEVICE_ID}/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'forceSync' }),

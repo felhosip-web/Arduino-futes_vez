@@ -1,0 +1,28 @@
+#pragma once
+#include <Arduino.h>
+
+// ---------------------------------------------------------------------------
+// WiFi - Setup AP (opcionális override). Ha üres, az AP SSID "Futes-Setup-XXXX" lesz.
+// ---------------------------------------------------------------------------
+static constexpr char WIFI_SETUP_SSID[] = "";
+static constexpr char WIFI_SETUP_PASS[] = "";  // üres => jelszó a MAC utolsó 6 hex karaktere
+
+// ---------------------------------------------------------------------------
+// MQTT (HiveMQ Cloud, TLS 8883) - TÖLTSD KI A SAJÁT ÉRTÉKEIDDEL
+// NE commitold a valós hitelesítő adatokat!
+// ---------------------------------------------------------------------------
+static constexpr char MQTT_BROKER_HOST[] = "your-cluster-id.s1.eu.hivemq.cloud";
+static constexpr uint16_t MQTT_BROKER_PORT = 8883;
+static constexpr char MQTT_USERNAME[] = "your_mqtt_username";
+static constexpr char MQTT_PASSWORD[] = "your_mqtt_password";
+static constexpr char MQTT_CLIENT_ID[] = "esp32-futes";
+static constexpr char MQTT_TOPIC_STATUS[] = "futes/haz-futes/status";
+static constexpr char MQTT_TOPIC_CMD[] = "futes/haz-futes/cmd";
+static constexpr char MQTT_TOPIC_LOG[] = "futes/haz-futes/log";
+static constexpr char MQTT_TOPIC_ACK[] = "futes/haz-futes/ack";
+static constexpr uint32_t MQTT_RECONNECT_MS = 5000;
+
+static constexpr bool TLS_REQUIRE_CA_CERT = true;
+
+// A többi hardver/üzemi konstans a config.h-ban található (GPIO, NRF, timeoutok, biztonság).
+// Másold ezt a fájlt config.h néven, töltsd ki a fenti értékeket, és töltsd be a saját CA-t a hivemq_ca.h-ba.

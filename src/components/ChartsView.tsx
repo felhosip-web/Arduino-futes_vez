@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { API_URL, DEVICE_ID } from '../config';
+import { API_URL, DEVICE_ID, apiFetch } from '../config';
 import type { HeatingStatusPayload } from '../types/heating';
 import {
   DEFAULT_RESOLUTION_BY_RANGE,
@@ -151,7 +151,7 @@ export function ChartsView({ liveStatus, refreshSignal = 0 }: ChartsViewProps) {
           sensor: 'all',
         });
 
-        const res = await fetch(
+        const res = await apiFetch(
           `${API_URL}/api/heating/${DEVICE_ID}/history?${params.toString()}`,
           { signal: options?.signal }
         );

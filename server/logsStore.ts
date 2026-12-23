@@ -8,12 +8,15 @@ export interface LogEntry {
   code: string;
   message: string;
   source: LogSource;
+  /** Eszközazonosító: ha nincs megadva, globális backend esemény (minden eszköz nézetében látszik) */
+  deviceId?: string;
 }
 
 export interface LogsQueryOptions {
   page?: number;
   limit?: number;
   level?: LogLevel;
+  deviceId?: string;
 }
 
 export interface LogsQueryResult {
@@ -61,7 +64,8 @@ export class LogsStore {
     code: string,
     message: string,
     source: LogSource,
-    timestamp?: string
+    timestamp?: string,
+    deviceId?: string
   ): LogEntry {
     const entry: LogEntry = {
       id: this.nextId++,
@@ -73,6 +77,7 @@ export class LogsStore {
       code: String(code || 'EVENT').slice(0, 32),
       message: String(message ?? '').slice(0, 240),
       source,
+      ...(deviceId ? { deviceId } : {}),
     };
 
     this.buffer[this.head] = entry;
@@ -84,26 +89,37 @@ export class LogsStore {
     return entry;
   }
 
-  public getNewestFirst(level?: LogLevel): LogEntry[] {
+  private matchesFilter(
+    entry: LogEntry,
+    level?: LogLevel,
+    deviceId?: string
+  ): boolean {
+    if (level && entry.level !== level) return false;
+    // Globális (deviceId nélküli) backend események minden eszköz nézetében látszanak
+    if (deviceId && entry.deviceId && entry.deviceId !== deviceId) return false;
+    return true;
+  }
+
+  public getNewestFirst(level?: LogLevel, deviceId?: string): LogEntry[] {
     const result: LogEntry[] = [];
     for (let i = 0; i < this.count; i++) {
       const idx = (this.head - 1 - i + this.capacity) % this.capacity;
       const entry = this.buffer[idx];
       if (!entry) continue;
-      if (level && entry.level !== level) continue;
+      if (!this.matchesFilter(entry, level, deviceId)) continue;
       result.push(entry);
     }
     return result;
   }
 
-  public getOldestFirst(level?: LogLevel): LogEntry[] {
+  public getOldestFirst(level?: LogLevel, deviceId?: string): LogEntry[] {
     const result: LogEntry[] = [];
     const start = (this.head - this.count + this.capacity) % this.capacity;
     for (let i = 0; i < this.count; i++) {
       const idx = (start + i) % this.capacity;
       const entry = this.buffer[idx];
       if (!entry) continue;
-      if (level && entry.level !== level) continue;
+      if (!this.matchesFilter(entry, level, deviceId)) continue;
       result.push(entry);
     }
     return result;
@@ -120,7 +136,7 @@ export class LogsStore {
       : 1;
     const page = Math.max(rawPage, 1);
 
-    const filtered = this.getNewestFirst(options.level);
+    const filtered = this.getNewestFirst(options.level, options.deviceId);
     const total = filtered.length;
     const pages = total === 0 ? 1 : Math.ceil(total / limit);
     const offset = (page - 1) * limit;
@@ -135,8 +151,8 @@ export class LogsStore {
     };
   }
 
-  public exportText(level?: LogLevel): string {
-    const entries = this.getOldestFirst(level);
+  public exportText(level?: LogLevel, deviceId?: string): string {
+    const entries = this.getOldestFirst(level, deviceId);
     if (entries.length === 0) {
       return '';
     }
@@ -147,11 +163,25 @@ export class LogsStore {
     );
   }
 
-  public clear(): number {
-    const deleted = this.count;
+  public clear(deviceId?: string): number {
+    if (!deviceId) {
+      const deleted = this.count;
+      this.buffer.fill(undefined);
+      this.head = 0;
+      this.count = 0;
+      return deleted;
+    }
+
+    // Csak a megadott eszközhöz tartozó bejegyzések törlése (a globálisak maradnak)
+    const kept = this.getOldestFirst(undefined).filter((e) => e.deviceId && e.deviceId !== deviceId || !e.deviceId);
     this.buffer.fill(undefined);
     this.head = 0;
     this.count = 0;
-    return deleted;
+    for (const entry of kept) {
+      this.buffer[this.head] = entry;
+      this.head = (this.head + 1) % this.capacity;
+      if (this.count < this.capacity) this.count++;
+    }
+    return kept.length; // nem pontos "deleted" szám, de a hívó csak információra használja
   }
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import { AlertTriangle, LayoutDashboard, LineChart, ScrollText } from 'lucide-react';
-import { API_URL, DEVICE_ID } from './config';
+import { API_KEY, API_URL, DEVICE_ID, apiFetch } from './config';
 import {
   DEFAULT_ALARM_CONFIG,
   DEFAULT_ALARM_STATE,

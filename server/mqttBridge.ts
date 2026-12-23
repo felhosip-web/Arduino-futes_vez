@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import mqtt from 'mqtt';
 import type { MqttClient } from 'mqtt';
 import type { Server as SocketIOServer } from 'socket.io';
@@ -19,10 +20,40 @@ import type {
   SensorStatusMap,
   StoredDeviceState,
 } from './types.ts';
-import { SAFETY_OVERHEAT_TEMP, validateDs18b20RomAddress } from './validation.ts';
+import {
+  SAFETY_OVERHEAT_TEMP,
+  validateDeviceId,
+  validateDs18b20RomAddress,
+} from './validation.ts';
 
 const VALID_PUMP_MODES: readonly PumpMode[] = ['auto', 'manual_on', 'manual_off'];
 const VALID_PUMP_SENSORS: readonly PumpStartSensor[] = ['kazan', 'eloremeno', 'max'];
+
+/** Engedélyezett top-level ESP státuszmezők (a safety mindig szerver-oldali) */
+const STATUS_TOP_KEYS = new Set<string>([
+  'currentTemp',
+  'targetTemp',
+  'heatingOn',
+  'mode',
+  'online',
+  'kazan_status',
+  'pumpState',
+  'pumpOn',
+  'relayFeedbackOn',
+  'relayFault',
+  'pumpControl',
+  'serviceMode',
+  'nrf24_ok',
+  'nrf24Ok',
+  'loopFault',
+  'nanoLoopFault',
+  'loopMaxMs',
+  'loopLastMs',
+  'dmaWaitUs',
+  'error',
+  'manualHeating',
+  'nanoCounter',
+]);
 
 function mergeDefined<T extends object>(
   base: T | undefined,
@@ -67,9 +98,10 @@ export function mergeHeatingStatus(
     };
   }
 
+  // Csak ismert státuszmezők kerülhetnek a tárolt állapotba (megakadályozza a tetszőleges kulcsok befecskendezését)
   const cleanTop: Partial<HeatingStatusPayload> = {};
   for (const [key, value] of Object.entries(parsed)) {
-    if (value !== undefined && key !== 'safety') {
+    if (value !== undefined && STATUS_TOP_KEYS.has(key)) {
       (cleanTop as Record<string, unknown>)[key] = value;
     }
   }
@@ -122,7 +154,12 @@ export function mergeHeatingStatus(
     ...prevStatus,
     ...cleanTop,
     ...extraLoopFields,
-    homersekletek: mergeDefined(prevStatus.homersekletek, parsed.homersekletek)!,
+    homersekletek: mergeDefined(prevStatus.homersekletek, parsed.homersekletek) ?? {
+      eloremeno: null,
+      visszatero: null,
+      kazan: null,
+      kulteri: null,
+    },
     kimenetek: mergeDefined(prevStatus.kimenetek, parsed.kimenetek)!,
     pumpConfig: mergeDefined(prevStatus.pumpConfig, parsed.pumpConfig)!,
     alarmConfig: mergeDefined(prevStatus.alarmConfig, normalizedAlarm)!,
@@ -200,7 +237,10 @@ export class HeatingMqttBridge {
   private readonly logsStore: LogsStore;
   private readonly states = new Map<string, StoredDeviceState>();
   private readonly historyStores = new Map<string, HistoryStore>();
-  private readonly lastCommands = new Map<string, { command: HeatingCommand; sentAt: number }>();
+  private readonly lastCommands = new Map<
+    string,
+    { command: HeatingCommand; sentAt: number; cmdId?: string; confirmed: boolean }
+  >();
   private readonly onlineStates = new Map<string, boolean>();
   private readonly serviceModeStates = new Map<string, boolean>();
   private readonly relayFaultStates = new Map<string, boolean>();
@@ -211,7 +251,10 @@ export class HeatingMqttBridge {
   private readonly pendingAcks = new Map<
     string,
     {
+      deviceId?: string;
+      cmdSeq?: number;
       resolve: (result: CmdAckResult) => void;
+      reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -336,8 +379,13 @@ export class HeatingMqttBridge {
     return store;
   }
 
-  public logBackendEvent(level: LogLevel, code: string, message: string): void {
-    this.logsStore.add(level, code, message, 'backend');
+  public logBackendEvent(
+    level: LogLevel,
+    code: string,
+    message: string,
+    deviceId?: string
+  ): void {
+    this.logsStore.add(level, code, message, 'backend', undefined, deviceId);
   }
 
   public connect(): void {
@@ -463,6 +511,10 @@ export class HeatingMqttBridge {
     if (!match) return;
 
     const deviceId = match[1];
+    if (!validateDeviceId(deviceId)) {
+      console.warn(`[MQTT] Érvénytelen eszközazonosító a topic-on (${topic})`);
+      return;
+    }
     const messageType = match[2] as 'status' | 'telemetry';
 
     let parsed: HeatingStatusPayload;
@@ -484,8 +536,8 @@ export class HeatingMqttBridge {
       id: deviceId,
       lastStatus: mergedStatus,
       status: mergedStatus,
-      lastCommand: savedCmd?.command ?? prev?.lastCommand ?? null,
-      lastCommandAt: savedCmd?.sentAt ?? prev?.lastCommandAt ?? null,
+      lastCommand: (savedCmd?.confirmed ? savedCmd.command : prev?.lastCommand) ?? null,
+      lastCommandAt: (savedCmd?.confirmed ? savedCmd.sentAt : prev?.lastCommandAt) ?? null,
       lastStatusAt: fullPayload ? nowMs : (prev?.lastStatusAt ?? null),
       lastTelemetryAt: messageType === 'telemetry' ? nowMs : (prev?.lastTelemetryAt ?? null),
       lastUpdatedAt: nowMs,
@@ -497,13 +549,17 @@ export class HeatingMqttBridge {
     this.states.set(deviceId, nextState);
     this.getHistoryStore(deviceId).recordFromStatus(mergedStatus, nowMs);
 
+    const logEvent = (level: LogLevel, code: string, message: string): void => {
+      this.logBackendEvent(level, code, message, deviceId);
+    };
+
     if (messageType === 'status' && typeof parsed.online === 'boolean') {
       const prevOnline = this.onlineStates.get(deviceId);
       if (parsed.online && prevOnline !== true) {
-        this.logBackendEvent('INFO', 'ESP_ONLINE', `${deviceId} online`);
+        logEvent('INFO', 'ESP_ONLINE', `${deviceId} online`);
       } else if (!parsed.online && prevOnline !== false) {
         const reason = typeof parsed.error === 'string' && parsed.error ? parsed.error : 'offline';
-        this.logBackendEvent('WARN', 'ESP_OFFLINE', `${deviceId}: ${reason}`);
+        logEvent('WARN', 'ESP_OFFLINE', `${deviceId}: ${reason}`);
       }
       this.onlineStates.set(deviceId, parsed.online);
     }
@@ -511,9 +567,9 @@ export class HeatingMqttBridge {
     if (typeof parsed.serviceMode === 'boolean') {
       const prevServiceMode = this.serviceModeStates.get(deviceId);
       if (parsed.serviceMode && prevServiceMode !== true) {
-        this.logBackendEvent('INFO', 'SERVICE_MODE_ON', `${deviceId} szerviz kapcsoló BE (Slave)`);
+        logEvent('INFO', 'SERVICE_MODE_ON', `${deviceId} szerviz kapcsoló BE (Slave)`);
       } else if (!parsed.serviceMode && prevServiceMode === true) {
-        this.logBackendEvent('INFO', 'SERVICE_MODE_OFF', `${deviceId} szerviz kapcsoló KI (Slave)`);
+        logEvent('INFO', 'SERVICE_MODE_OFF', `${deviceId} szerviz kapcsoló KI (Slave)`);
       }
       this.serviceModeStates.set(deviceId, parsed.serviceMode);
     }
@@ -529,13 +585,9 @@ export class HeatingMqttBridge {
               ? 'BE'
               : 'KI'
             : '?';
-        this.logBackendEvent(
-          'WARN',
-          'RELAY_FAULT',
-          `${deviceId} commanded=${cmdStr} feedback=${fbStr}`
-        );
+        logEvent('WARN', 'RELAY_FAULT', `${deviceId} commanded=${cmdStr} feedback=${fbStr}`);
       } else if (!parsed.relayFault && prevRelayFault === true) {
-        this.logBackendEvent('INFO', 'RELAY_OK', `${deviceId} relé visszacsatolás helyreállt`);
+        logEvent('INFO', 'RELAY_OK', `${deviceId} relé visszacsatolás helyreállt`);
       }
       this.relayFaultStates.set(deviceId, parsed.relayFault);
     }
@@ -547,13 +599,9 @@ export class HeatingMqttBridge {
           typeof parsed.loopMaxMs === 'number' && Number.isFinite(parsed.loopMaxMs)
             ? ` (max=${parsed.loopMaxMs}ms)`
             : '';
-        this.logBackendEvent(
-          'ERROR',
-          'ESP_LOOP_FAULT',
-          `${deviceId} ESP32 loop ciklusidő hiba${maxInfo}`
-        );
+        logEvent('ERROR', 'ESP_LOOP_FAULT', `${deviceId} ESP32 loop ciklusidő hiba${maxInfo}`);
       } else if (!parsed.loopFault && prevLoopFault === true) {
-        this.logBackendEvent('INFO', 'ESP_LOOP_OK', `${deviceId} ESP32 loop ciklusidő helyreállt`);
+        logEvent('INFO', 'ESP_LOOP_OK', `${deviceId} ESP32 loop ciklusidő helyreállt`);
       }
       this.loopFaultStates.set(deviceId, parsed.loopFault);
     }
@@ -561,13 +609,9 @@ export class HeatingMqttBridge {
     if (typeof parsed.nanoLoopFault === 'boolean') {
       const prevNanoLoopFault = this.nanoLoopFaultStates.get(deviceId);
       if (parsed.nanoLoopFault && prevNanoLoopFault !== true) {
-        this.logBackendEvent(
-          'ERROR',
-          'NANO_LOOP_FAULT',
-          `${deviceId} Nano loop ciklusidő hiba`
-        );
+        logEvent('ERROR', 'NANO_LOOP_FAULT', `${deviceId} Nano loop ciklusidő hiba`);
       } else if (!parsed.nanoLoopFault && prevNanoLoopFault === true) {
-        this.logBackendEvent('INFO', 'NANO_LOOP_OK', `${deviceId} Nano loop ciklusidő helyreállt`);
+        logEvent('INFO', 'NANO_LOOP_OK', `${deviceId} Nano loop ciklusidő helyreállt`);
       }
       this.nanoLoopFaultStates.set(deviceId, parsed.nanoLoopFault);
     }
@@ -575,17 +619,9 @@ export class HeatingMqttBridge {
     if (typeof parsed.sensorUnknown === 'boolean') {
       const prevSensorUnknown = this.sensorUnknownStates.get(deviceId);
       if (parsed.sensorUnknown && prevSensorUnknown !== true) {
-        this.logBackendEvent(
-          'WARN',
-          'SENSOR_UNKNOWN',
-          `${deviceId} ismeretlen DS18B20 szenzor - tanítás szükséges`
-        );
+        logEvent('WARN', 'SENSOR_UNKNOWN', `${deviceId} ismeretlen DS18B20 szenzor - tanítás szükséges`);
       } else if (!parsed.sensorUnknown && prevSensorUnknown === true) {
-        this.logBackendEvent(
-          'INFO',
-          'SENSOR_ROLES_OK',
-          `${deviceId} mind a 4 DS18B20 szerep azonosítva`
-        );
+        logEvent('INFO', 'SENSOR_ROLES_OK', `${deviceId} mind a 4 DS18B20 szerep azonosítva`);
       }
       this.sensorUnknownStates.set(deviceId, parsed.sensorUnknown);
     }
@@ -600,17 +636,9 @@ export class HeatingMqttBridge {
             : 0;
         const deltaSign = deltaVal > 0 ? '+' : '';
         if (incomingTrend === 'up') {
-          this.logBackendEvent(
-            'INFO',
-            'TREND_UP',
-            `${deviceId} előremenő trend: FEL (${deltaSign}${deltaVal.toFixed(1)}°C)`
-          );
+          logEvent('INFO', 'TREND_UP', `${deviceId} előremenő trend: FEL (${deltaSign}${deltaVal.toFixed(1)}°C)`);
         } else {
-          this.logBackendEvent(
-            'INFO',
-            'TREND_DOWN',
-            `${deviceId} előremenő trend: LE (${deltaSign}${deltaVal.toFixed(1)}°C)`
-          );
+          logEvent('INFO', 'TREND_DOWN', `${deviceId} előremenő trend: LE (${deltaSign}${deltaVal.toFixed(1)}°C)`);
         }
       }
       this.lastActiveTrends.set(deviceId, incomingTrend);
@@ -629,6 +657,7 @@ export class HeatingMqttBridge {
   }
 
   private handleIncomingLogMessage(deviceId: string, payloadBuffer: Buffer): void {
+    if (!validateDeviceId(deviceId)) return;
     let parsed: Record<string, unknown>;
     try {
       const raw = JSON.parse(payloadBuffer.toString('utf8')) as unknown;
@@ -640,15 +669,15 @@ export class HeatingMqttBridge {
     }
 
     const level = normalizeLogLevel(parsed.level);
-    if (level !== 'ERROR') {
+    if (!level) {
       return;
     }
 
-    const code = typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : 'ESP_ERROR';
+    const code = typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : 'ESP_EVENT';
     const message = typeof parsed.message === 'string' ? parsed.message : '';
     const timestamp = typeof parsed.timestamp === 'string' ? parsed.timestamp : undefined;
 
-    this.logsStore.add('ERROR', code, message, 'esp', timestamp);
+    this.logsStore.add(level, code, message, 'esp', timestamp, deviceId);
   }
 
   private handleIncomingAckMessage(deviceId: string, payloadBuffer: Buffer): void {
@@ -662,11 +691,20 @@ export class HeatingMqttBridge {
       return;
     }
 
+    if (!validateDeviceId(deviceId)) return;
     const cmdId = typeof parsed.cmdId === 'string' ? parsed.cmdId.trim() : '';
     if (!cmdId) return;
 
     const pending = this.pendingAcks.get(cmdId);
-    if (!pending) {
+    // Az ACK csak a parancsot kiküldő eszköztől származhat (és opcionális cmdSeq egyezés esetén)
+    if (!pending || (pending.deviceId && pending.deviceId !== deviceId)) {
+      return;
+    }
+    if (
+      pending.cmdSeq !== undefined &&
+      parsed.cmdSeq !== undefined &&
+      Number(parsed.cmdSeq) !== pending.cmdSeq
+    ) {
       return;
     }
 
@@ -700,7 +738,7 @@ export class HeatingMqttBridge {
       this.cmdAckSuccessCount++;
     } else {
       this.cmdAckFailCount++;
-      this.logBackendEvent('WARN', 'CMD_ACK_FAIL', `${deviceId} cmdId=${cmdId} reason=${reason}`);
+      this.logBackendEvent('WARN', 'CMD_ACK_FAIL', `${deviceId} cmdId=${cmdId} reason=${reason}`, deviceId);
     }
     this.emitMqttStats();
 
@@ -716,28 +754,37 @@ export class HeatingMqttBridge {
   }
 
   public generateCmdId(): { cmdId: string; cmdSeq: number } {
-    const rand = Math.random().toString(36).slice(2, 6).padEnd(4, '0');
-    const cmdId = `cmd_${Date.now()}_${rand}`;
+    // Kriptográfiailag erős azonosító: a közös brokeren más kliens nem tudja kitalálni
+    const cmdId = `cmd_${Date.now()}_${randomUUID()}`;
     this.cmdSeqCounter = (this.cmdSeqCounter % 255) + 1;
     return { cmdId, cmdSeq: this.cmdSeqCounter };
   }
 
   public createCommandAckWaiter(
     cmdId: string,
-    timeoutMs = 3000
+    timeoutMs = 3000,
+    deviceId?: string,
+    cmdSeq?: number
   ): { promise: Promise<CmdAckResult>; cancel: () => void } {
     let settled = false;
     let resolveFn!: (result: CmdAckResult) => void;
+    let rejectFn!: (err: Error) => void;
     let timer!: ReturnType<typeof setTimeout>;
 
-    const promise = new Promise<CmdAckResult>((resolve) => {
+    const promise = new Promise<CmdAckResult>((resolve, reject) => {
       resolveFn = resolve;
+      rejectFn = reject;
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         this.pendingAcks.delete(cmdId);
         this.cmdAckFailCount++;
-        this.logBackendEvent('WARN', 'CMD_ACK_TIMEOUT', `CMD_ACK_TIMEOUT cmdId=${cmdId}`);
+        this.logBackendEvent(
+          'WARN',
+          'CMD_ACK_TIMEOUT',
+          `CMD_ACK_TIMEOUT cmdId=${cmdId}`,
+          deviceId
+        );
         this.emitMqttStats();
         resolve({
           cmdId,
@@ -748,7 +795,10 @@ export class HeatingMqttBridge {
       }, timeoutMs);
 
       this.pendingAcks.set(cmdId, {
+        deviceId,
+        cmdSeq,
         timer,
+        reject: rejectFn,
         resolve: (result) => {
           if (settled) return;
           settled = true;
@@ -773,8 +823,24 @@ export class HeatingMqttBridge {
     return { promise, cancel };
   }
 
+  /** Csak sikeresen nyugtázott parancs lesz a későbbi részleges parancsok friss bázisa */
+  public confirmCommand(deviceId: string, cmdId: string): void {
+    const cmd = this.lastCommands.get(deviceId);
+    if (!cmd || cmd.cmdId !== cmdId || cmd.confirmed) return;
+    cmd.confirmed = true;
+    const existing = this.states.get(deviceId);
+    if (existing) {
+      existing.lastCommand = cmd.command;
+      existing.lastCommandAt = cmd.sentAt;
+    }
+  }
+
   public publishAction(deviceId: string, actionPayload: Record<string, unknown>): Promise<void> {
     return new Promise((resolve, reject) => {
+      if (!validateDeviceId(deviceId)) {
+        reject(new Error('Érvénytelen eszközazonosító.'));
+        return;
+      }
       this.publishedCount++;
       if (!this.client || !this.connected) {
         this.pubFailedCount++;
@@ -811,6 +877,10 @@ export class HeatingMqttBridge {
     meta?: { cmdId: string; cmdSeq: number }
   ): Promise<void> {
     return new Promise((resolve, reject) => {
+      if (!validateDeviceId(deviceId)) {
+        reject(new Error('Érvénytelen eszközazonosító.'));
+        return;
+      }
       this.publishedCount++;
       if (!this.client || !this.connected) {
         this.pubFailedCount++;
@@ -838,12 +908,9 @@ export class HeatingMqttBridge {
         this.lastBrokerError = null;
         this.recordLatencySample(Date.now() - startMs);
         const sentAt = Date.now();
-        this.lastCommands.set(deviceId, { command, sentAt });
-        const existing = this.states.get(deviceId);
-        if (existing) {
-          existing.lastCommand = command;
-          existing.lastCommandAt = sentAt;
-        }
+        // A parancs csak PUBACK után kerül "pending" állapotba; a friss bázisba
+        // kizárólag a confirmCommand() (sikeres CMD_ACK) után kerül be.
+        this.lastCommands.set(deviceId, { command, sentAt, cmdId: meta?.cmdId, confirmed: false });
         this.emitMqttStats();
         resolve();
       });
@@ -866,6 +933,7 @@ export class HeatingMqttBridge {
     for (const [cmdId, pending] of this.pendingAcks.entries()) {
       clearTimeout(pending.timer);
       this.pendingAcks.delete(cmdId);
+      pending.reject(new Error('A szerver leáll, a parancs nyugtázása megszakadt.'));
     }
     this.client?.end(true);
     this.connected = false;

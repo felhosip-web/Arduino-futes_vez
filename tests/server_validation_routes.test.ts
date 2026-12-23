@@ -106,6 +106,7 @@ function createMockBridge(deviceState: StoredDeviceState | undefined) {
     publishAction: async (deviceId: string, payload: Record<string, unknown>) => {
       publishedActions.push({ deviceId, payload });
     },
+    confirmCommand: () => {},
     logBackendEvent: (level: string, code: string, message: string) => {
       logs.push({ level, code, message });
     },

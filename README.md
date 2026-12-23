@@ -629,6 +629,14 @@ Indítsd el a rendszert pontosan ebben a sorrendben:
 ├── .gitignore
 ├── package.json
 ├── server.ts                       # Express + Socket.IO + Vite belépési pont
+├── server/
+│   ├── auth.ts                     # Bearer auth + Socket.IO auth + rate limit
+│   ├── types.ts                    # Közös TypeScript típusok
+│   ├── validation.ts               # Szigorú parancs-validáció
+│   ├── mqttBridge.ts               # HiveMQ TLS híd + CMD_ACK
+│   ├── heatingRoutes.ts            # REST API + eszköz-mutex
+│   ├── historyStore.ts             # Hőmérséklet-előzmények (in-memory)
+│   └── logsStore.ts                # Naplópuffer (in-memory)
 ├── nano/                           # Arduino Nano (SLAVE / Kazán) firmware
 │   ├── platformio.ini
 │   └── src/
@@ -637,8 +645,8 @@ Indítsd el a rendszert pontosan ebben a sorrendben:
 ├── esp32/                          # ESP32-C3 (MASTER / Gateway) firmware
 │   ├── platformio.ini
 │   └── src/
-│       ├── config.h                # WiFi, HiveMQ TLS, GPIO kiosztás, kalibráció
-│       ├── config.h.example        # (Ajánlott sablon jelszavak nélkül Git-hez)
+│       ├── config.h                # WiFi, HiveMQ TLS, GPIO kiosztás, kalibráció (helyi, ne commitold a titkokat)
+│       ├── config.h.example        # Titkok nélküli sablon (másold config.h néven)
 │       ├── lcd.h                   # 2x20 I2C LCD + 0..5 állapot + 6..7 trend ikonok + 100ms refresh
 │       ├── menu.h                  # Menürendszer típusok és osztálydeklaráció
 │       ├── menu.cpp                # Főképernyő, almenük, TREND nézet, szerkesztés, 20s timeout
