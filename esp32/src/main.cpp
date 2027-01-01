@@ -175,6 +175,15 @@ bool startSensorScanJob(const char* cmdId);
 bool startSensorLearnJob(uint8_t role, const uint8_t addr[8], const char* cmdId);
 bool startSensorRolesSyncJob();
 
+// Wi-Fi és NRF24 ugyanazon ESP32-C3-on nem használható egyszerre.
+// Az NRF24 kap prioritást a fűtésbiztonság miatt; a Wi-Fi/MQTT karbantartás
+// kizárólag akkor fut, amikor nincs függő NRF tranzakció vagy szenzorjob.
+bool nrfRadioHasPriority() {
+    return nrfState == NRF_WAITING ||
+           nrfImmediatePending ||
+           sensorJobType != SJOB_NONE;
+}
+
 // ============================================================================
 // ESEMÉNY- ÉS HIBANAPLÓ (KÖRKÖRÖS PUFFER + SERIAL + AZONNALI MQTT ERROR)
 // ============================================================================
@@ -1817,6 +1826,19 @@ void handleNrfTimeout(uint32_t now) {
 }
 
 void handleNrf(uint32_t now) {
+    // Wi-Fi beállító portál aktív: az NRF24 itt szünetel, és a függő
+    // tranzakció DMA-ja azonnal lezárul, hogy ne legyen párhuzamos rádióhasználat.
+    if (wifiPortalActive) {
+        if (nrfState == NRF_WAITING) {
+            nrfState = NRF_IDLE;
+            nrfRetry = 0;
+            nrfDma.flushAndDrain();
+        }
+        nrfImmediatePending = false;
+        dmaQueueFullLogged = false;
+        return;
+    }
+
     NrfPacket rx{};
     NrfDmaRadio::PollResult dmaRes = nrfDma.poll(&rx);
     if (dmaRes.hasTimingUpdate) {
@@ -2774,6 +2796,9 @@ void startNtpSync(uint32_t now) {
 }
 
 void maintainTimeAndSync(uint32_t now) {
+    if (wifiPortalActive || nrfRadioHasPriority()) {
+        return;
+    }
     if (WiFi.status() == WL_CONNECTED) {
         if (!ntpConfigured) {
             startNtpSync(now);
@@ -2842,6 +2867,11 @@ void maintainConnectivity(uint32_t now) {
     if (wifiPortalActive) {
         wifiPortalDns.processNextRequest();
         wifiPortalServer.handleClient();
+    }
+
+    // Wi-Fi/MQTT nincs engedélyezve aktív NRF24 tranzakció alatt.
+    if (nrfRadioHasPriority()) {
+        return;
     }
 
     if (WiFi.status() != WL_CONNECTED) {
